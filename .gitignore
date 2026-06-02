@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+agent-config.yaml
+agent_audit.log        # contains query text — may include schema details
+migrations/            # generated SQL files contain schema/index names

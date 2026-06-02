@@ -1,0 +1,133 @@
+"""
+config.py
+=========
+Loads and validates the agent configuration.
+
+Security Controls
+─────────────────
+• Connection URI is validated to only allow postgresql:// or postgresql+asyncpg:// schemes.
+• Passwords are NEVER logged or printed — use mask_connection_uri() from security_guardrails.
+• API keys are read from the YAML config or environment variables only — never hardcoded.
+• Slow query threshold is bounded (min 1ms, max 60 000ms) to prevent trivially broad queries.
+• Model context limit is bounded to prevent token-budget guardrail bypass.
+"""
+
+import os
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class DBConfig(BaseModel):
+    connection_uri: str = "postgresql://postgres:postgres@localhost:5432/my_dev_db"
+    slow_query_threshold_ms: int = 200
+
+    @field_validator("connection_uri", mode="before")
+    @classmethod
+    def resolve_and_validate_uri(cls, v: str) -> str:
+        """Resolve $ENV_VAR references then validate the URI scheme."""
+        # Resolve environment variable references (same pattern as api_key)
+        if isinstance(v, str) and v.startswith("$"):
+            env_var = v[1:] if v != "$ENV" else "DB_CONNECTION_URI"
+            resolved = os.environ.get(env_var) or os.environ.get("DB_CONNECTION_URI")
+            if not resolved:
+                raise ValueError(
+                    f"connection_uri references ${env_var} but that environment variable "
+                    f"is not set. Run: export {env_var}=\"postgresql://...\""
+                )
+            v = resolved
+
+        allowed_schemes = ("postgresql://", "postgresql+asyncpg://", "postgres://")
+        if not any(v.startswith(s) for s in allowed_schemes):
+            raise ValueError(
+                f"connection_uri must start with one of: {allowed_schemes}. "
+                "Got an unrecognised scheme — refusing to connect."
+            )
+        return v
+
+    @field_validator("slow_query_threshold_ms")
+    @classmethod
+    def validate_threshold(cls, v: int) -> int:
+        """Clamp threshold between 1ms and 60 000ms (1 minute) to prevent abuse."""
+        if v < 1:
+            raise ValueError("slow_query_threshold_ms must be at least 1ms.")
+        if v > 60_000:
+            raise ValueError("slow_query_threshold_ms must not exceed 60 000ms (1 minute).")
+        return v
+
+
+class LLMConfig(BaseModel):
+    provider: str = "ollama"
+    model_name: str = "deepseek-r1:8b"
+    base_url: str = "http://localhost:11434"
+    api_key: str | None = None
+    # Token budget cap — prevents guardrail bypass by setting an absurdly large value
+    model_context_limit: int = Field(default=8000, ge=1000, le=128_000)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def resolve_api_key_from_env(cls, v: str | None) -> str | None:
+        """
+        Resolves API keys from environment variables.
+        Supports any $VAR_NAME pattern in the YAML value:
+          - api_key: $ENV           → reads LLM_API_KEY env var
+          - api_key: $LLM_API_KEY   → reads LLM_API_KEY env var
+          - api_key: $GROQ_API_KEY  → reads GROQ_API_KEY env var
+          - api_key: sk-xxx...      → used as-is (literal value)
+        This keeps secrets out of the YAML file.
+        """
+        if v and isinstance(v, str) and v.startswith("$"):
+            env_var = v[1:] if v != "$ENV" else "LLM_API_KEY"
+            resolved = os.environ.get(env_var)
+            if resolved:
+                return resolved
+            # Fallback: also try LLM_API_KEY for any $... pattern
+            return os.environ.get("LLM_API_KEY")
+        return v
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, v: str) -> str:
+        allowed = {"openai", "groq", "ollama", "anthropic", "google-gla", "mistral"}
+        normalised = v.strip().lower()
+        if normalised not in allowed:
+            raise ValueError(
+                f"LLM provider '{v}' is not in the allowed list: {allowed}. "
+                "Add it explicitly to config.py if you are sure it is safe."
+            )
+        return normalised
+
+    @model_validator(mode="after")
+    def warn_if_no_api_key_for_remote_provider(self) -> "LLMConfig":
+        """Emit a warning (not an error) if using a remote provider without a key."""
+        if self.provider not in ("ollama",) and not self.api_key:
+            import warnings
+            warnings.warn(
+                f"No api_key set for provider '{self.provider}'. "
+                "The agent will likely fail when calling the LLM. "
+                "Set api_key in agent-config.yaml or via the LLM_API_KEY environment variable.",
+                stacklevel=2,
+            )
+        return self
+
+
+class AgentConfig(BaseModel):
+    database: DBConfig = Field(default_factory=DBConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+
+
+def load_config(config_path: str = "agent-config.yaml") -> AgentConfig:
+    """
+    Loads configuration from a YAML file.
+    All fields are validated by Pydantic — invalid configs raise immediately
+    rather than causing subtle runtime failures.
+    """
+    if os.path.exists(config_path):
+        with open(config_path, "r") as f:
+            data = yaml.safe_load(f)
+            if data is None:
+                data = {}
+            return AgentConfig(
+                database=data.get("database", {}),
+                llm=data.get("llm", {}),
+            )
+    return AgentConfig()
