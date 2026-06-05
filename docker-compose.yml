@@ -1,0 +1,32 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: db-optimizer-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: optimizer
+      POSTGRES_PASSWORD: optimizer_dev
+      POSTGRES_DB: optimizer_dev
+    ports:
+      - "5433:5432" 
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    command: >
+      postgres
+        -c shared_preload_libraries=pg_stat_statements
+        -c pg_stat_statements.track=all
+        -c pg_stat_statements.max=10000
+        -c log_min_duration_statement=0
+        -c track_io_timing=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U optimizer -d optimizer_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pg_data:
+    driver: local
