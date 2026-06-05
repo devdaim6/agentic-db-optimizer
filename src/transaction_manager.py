@@ -1,7 +1,21 @@
+"""
+transaction_manager.py
+=======================
+Sandboxed transaction executor — ALWAYS rolls back.
+
+Security Controls
+─────────────────
+• L4 – Structural length limit on DDL (via validate_proposed_ddl)
+• L2 – Denylist check (destructions, privilege escalation, FS access)
+• L3 – Allowlist check (only CREATE INDEX / STATISTICS / ANALYZE permitted)
+• DB  – Statement-level timeout (3 000 ms) injected via SET LOCAL
+• DB  – asyncpg transaction() guarantees ROLLBACK on any exit path via ForceRollbackException
+• No code path commits — ForceRollbackException is the only normal exit from the transaction.
+"""
+
 import asyncpg
 import json
-import re
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from src.security_guardrails import (
     SecurityViolationError,
     StructuralLimitError,
@@ -11,6 +25,7 @@ from src.security_guardrails import (
 
 
 class ForceRollbackException(Exception):
+    """Sentinel used to unconditionally trigger ROLLBACK at the end of every sandbox run."""
     pass
 
 
@@ -19,12 +34,26 @@ class DestructiveCommandException(SecurityViolationError):
     pass
 
 
+async def check_connection_health(conn: asyncpg.Connection) -> bool:
+    """
+    Verifies the connection is not in a broken / aborted transaction state
+    before handing it to a new pipeline phase.
+
+    Returns True if healthy, False if the connection needs to be recycled.
+    """
+    try:
+        await conn.fetchval("/* db-agent-internal */ SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
 async def test_hypothesis_in_transaction(
-    conn: asyncpg.Connection, 
-    proposed_ddl: str, 
+    conn: asyncpg.Connection,
+    proposed_ddl: str,
     target_query: str,
     agent_name: str = "validation_agent",
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """
     Sandbox Executor — always rolls back.
 
@@ -42,6 +71,19 @@ async def test_hypothesis_in_transaction(
     target_query : The parameterised-replaced EXPLAIN target
     agent_name   : Passed through to the audit log for traceability
     """
+    # ── Connection Health Guard ────────────────────────────────────────────
+    # Verify the connection is usable before entering the transaction.
+    # A previous phase may have left it in an error state.
+    if not await check_connection_health(conn):
+        audit_log(
+            "CONNECTION_UNHEALTHY", agent_name,
+            {"detail": "Connection failed health check before sandbox execution"}
+        )
+        raise RuntimeError(
+            "Database connection is in an unhealthy state. "
+            "Cannot execute sandbox transaction."
+        )
+
     # ── Security Gate ──────────────────────────────────────────────────────
     try:
         validate_proposed_ddl(proposed_ddl, agent_name=agent_name)
