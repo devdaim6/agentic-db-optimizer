@@ -1,7 +1,20 @@
+# Python & environments
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.env
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS & Editor
 .DS_Store
+.idea/
+.vscode/
+
+# DB Optimizer specific
 agent-config.yaml
-agent_audit.log        # contains query text — may include schema details
-migrations/            # generated SQL files contain schema/index names
+*.log                  # Covers agent_audit.log and any other logs
+migrations/            # Exclude local test migrations
+history.db             # Exclude local SQLite history

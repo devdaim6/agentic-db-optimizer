@@ -1,11 +1,17 @@
 database:
   # export DB_CONNECTION_URI="postgresql://user:pass@host:5432/mydb?sslmode=require"
   connection_uri: "$DB_CONNECTION_URI"
-  slow_query_threshold_ms: 50
+  slow_query_threshold_ms: 50     # Queries slower than this (ms) are considered for optimization
+
+  schema: "public"
 
 llm:
-  provider: "openai"       # openai | groq | ollama | anthropic | mistral
+  provider: "openai"              # openai | groq | ollama | anthropic | mistral
   model_name: "gpt-4o-mini"
   base_url: "https://api.openai.com/v1"
   # export LLM_API_KEY="sk-..."
   api_key: "$LLM_API_KEY"
+  model_context_limit: 8000
+
+pipeline:
+  max_optimization_attempts: 3

@@ -10,9 +10,11 @@ Security Controls
 • API keys are read from the YAML config or environment variables only — never hardcoded.
 • Slow query threshold is bounded (min 1ms, max 60 000ms) to prevent trivially broad queries.
 • Model context limit is bounded to prevent token-budget guardrail bypass.
+• Schema name is validated against a safe identifier pattern to prevent injection.
 """
 
 import os
+import re
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -20,12 +22,14 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class DBConfig(BaseModel):
     connection_uri: str = "postgresql://postgres:postgres@localhost:5432/my_dev_db"
     slow_query_threshold_ms: int = 200
+    # Schema to introspect — most apps use "public" but many production systems use custom schemas.
+    # Set to your app schema (e.g. "app", "tenant_001") if you use a non-public namespace.
+    db_schema: str = "public"
 
     @field_validator("connection_uri", mode="before")
     @classmethod
     def resolve_and_validate_uri(cls, v: str) -> str:
         """Resolve $ENV_VAR references then validate the URI scheme."""
-        # Resolve environment variable references (same pattern as api_key)
         if isinstance(v, str) and v.startswith("$"):
             env_var = v[1:] if v != "$ENV" else "DB_CONNECTION_URI"
             resolved = os.environ.get(env_var) or os.environ.get("DB_CONNECTION_URI")
@@ -52,6 +56,20 @@ class DBConfig(BaseModel):
             raise ValueError("slow_query_threshold_ms must be at least 1ms.")
         if v > 60_000:
             raise ValueError("slow_query_threshold_ms must not exceed 60 000ms (1 minute).")
+        return v
+
+    @field_validator("db_schema")
+    @classmethod
+    def validate_schema_name(cls, v: str) -> str:
+        """Validate schema is a safe SQL identifier — prevents injection via config."""
+        v = v.strip()
+        if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_$]*$', v):
+            raise ValueError(
+                f"schema '{v}' is not a valid PostgreSQL identifier. "
+                "Use only letters, digits, underscores, and dollar signs."
+            )
+        if len(v) > 63:
+            raise ValueError(f"schema name '{v}' exceeds PostgreSQL's 63-character limit.")
         return v
 
 
@@ -110,9 +128,28 @@ class LLMConfig(BaseModel):
         return self
 
 
+class PipelineConfig(BaseModel):
+    """Tuning knobs for the optimization pipeline itself."""
+
+    # How many hypothesis→validation iterations to allow before giving up.
+    # Increase for local/offline models (Ollama) that may need more tries.
+    # Decrease for rate-limited API providers to conserve quota.
+    max_optimization_attempts: int = Field(default=3, ge=1, le=10)
+
+    @field_validator("max_optimization_attempts")
+    @classmethod
+    def validate_attempts(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("max_optimization_attempts must be at least 1.")
+        if v > 10:
+            raise ValueError("max_optimization_attempts must not exceed 10 (prevents runaway LLM costs).")
+        return v
+
+
 class AgentConfig(BaseModel):
     database: DBConfig = Field(default_factory=DBConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    pipeline: PipelineConfig = Field(default_factory=PipelineConfig)
 
 
 def load_config(config_path: str = "agent-config.yaml") -> AgentConfig:
@@ -129,5 +166,6 @@ def load_config(config_path: str = "agent-config.yaml") -> AgentConfig:
             return AgentConfig(
                 database=data.get("database", {}),
                 llm=data.get("llm", {}),
+                pipeline=data.get("pipeline", {}),
             )
     return AgentConfig()
