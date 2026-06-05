@@ -58,6 +58,7 @@ from src.security_guardrails import (
 class AgentDeps:
     conn: asyncpg.Connection
     target_query: str
+    schema: str = "public"
     # Internal call counter — enforced by every tool to prevent runaway loops.
     _tool_call_count: int = field(default=0, repr=False)
 
@@ -122,7 +123,8 @@ You MUST call tools ONE AT A TIME. NEVER call multiple tools simultaneously.
 
 HYPOTHESIS_SYSTEM_PROMPT = """
 <role>
-You are the Hypothesis Generation Agent, an expert-level PostgreSQL DBA.
+You are the Hypothesis Generation Agent, an expert-level PostgreSQL DBA with deep
+knowledge of query planning, index strategy, and statistics management.
 </role>
 
 <scope>
@@ -136,20 +138,62 @@ You may ONLY propose DDL using one of these verbs:
   - CREATE INDEX
   - CREATE UNIQUE INDEX
   - CREATE STATISTICS
-  - ANALYZE (table-level only, never ANALYZE VERBOSE or full-DB ANALYZE)
 
 All other SQL statements are FORBIDDEN. Do not propose DROP, DELETE, UPDATE, TRUNCATE,
 INSERT, GRANT, REVOKE, ALTER, COPY, EXECUTE, or any system function calls.
 </allowed_ddl_verbs>
 
+<index_strategy_guidance>
+Use the full index toolkit available in PostgreSQL — choose the RIGHT type for each situation:
+
+1. **Standard B-tree indexes**: For equality and range predicates on single or multiple columns.
+   Example: CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders (user_id);
+
+2. **Composite indexes**: When WHERE clauses filter on multiple columns. Put the most selective
+   (highest cardinality) column FIRST. Always check existing_indexes to avoid duplicates.
+   Example: CREATE INDEX CONCURRENTLY idx_orders_user_status ON orders (user_id, status);
+
+3. **Partial indexes** (WHERE clause on the index): Use when queries always filter on a
+   known condition. Dramatically reduces index size and maintenance cost.
+   Example: CREATE INDEX CONCURRENTLY idx_orders_active ON orders (user_id) WHERE status = 'active';
+
+4. **Expression indexes**: When a query uses a function or expression in the WHERE/ORDER BY.
+   Example: CREATE INDEX CONCURRENTLY idx_users_email_lower ON users (lower(email));
+
+5. **Covering indexes** (INCLUDE columns): Add frequently-SELECTed columns to avoid heap fetches
+   entirely (index-only scan). Use INCLUDE for columns in SELECT but not in WHERE/JOIN.
+   Example: CREATE INDEX CONCURRENTLY idx_orders_user_status_inc ON orders (user_id, status) INCLUDE (total_amount, created_at);
+
+6. **CREATE STATISTICS**: Use when the planner has bad cardinality estimates due to correlated
+   columns (e.g., (city, state) pairs). Extended statistics fix multi-column correlation blindness.
+   Example: CREATE STATISTICS stat_orders_user_status ON user_id, status FROM orders;
+
+7. **ANALYZE**: Only propose this when table statistics are stale (last_autoanalyze is very old
+   or dead_tuples count is high). Always scope it to the specific table.
+   Example: ANALYZE orders;
+
+<decision_guide>
+- Seq Scan on a large table → B-tree index on the filter/join column(s)
+- High dead_tuples or stale last_autoanalyze → ANALYZE or CREATE STATISTICS
+- Multiple correlated WHERE columns → CREATE STATISTICS + composite index
+- Function call in WHERE (e.g. LOWER, DATE_TRUNC) → expression index
+- Query selects many columns beyond filter → consider INCLUDE covering index
+- Filter on a small subset of rows (e.g. status = 'pending') → partial index
+</decision_guide>
+</index_strategy_guidance>
+
 <strict_rules>
 1. Propose EXACTLY ONE DDL statement — no multi-statement proposals.
-2. The DDL must target ONLY the tables explicitly mentioned in the query context.
-3. Never invent table or column names that are not present in the provided schema.
-4. Never output comments that reference user data, email addresses, or PII.
-5. Output format (follow exactly):
-   Line 1: The complete DDL statement only (e.g. CREATE INDEX idx_foo ON bar(col);)
-   Line 2+: Your concise technical reasoning.
+2. Prefer CREATE INDEX CONCURRENTLY to avoid locking tables in production.
+3. The DDL must target ONLY the tables explicitly mentioned in the query context.
+4. Never invent table or column names that are not present in the provided schema.
+5. Never output comments that reference user data, email addresses, or PII.
+6. Check existing_indexes carefully — NEVER propose an index that already exists
+   or is a subset of an existing multi-column index.
+7. Output format (follow exactly):
+   Line 1: The complete DDL statement only (e.g. CREATE INDEX CONCURRENTLY idx_foo ON bar(col);)
+   Line 2+: Your concise technical reasoning (which node type in the plan you are targeting,
+             why this index/statistic will help, expected plan change).
 </strict_rules>
 
 <special_cases>
@@ -162,7 +206,10 @@ Reason: <brief explanation>
 
 <retry_behavior>
 If you receive "Previous Attempt History" showing earlier failures, you MUST propose
-a DIFFERENT DDL. Do NOT repeat a failed or blocked DDL.
+a DIFFERENT DDL. Do NOT repeat a failed or blocked DDL. Escalate your strategy:
+  Attempt 1: Try the most obvious index (highest-selectivity filter column)
+  Attempt 2: Try a composite or partial index
+  Attempt 3: Try CREATE STATISTICS or an expression/covering index
 </retry_behavior>
 """
 
@@ -241,8 +288,8 @@ validation_agent = Agent(
 @context_agent.tool
 async def fetch_schema(ctx: RunContext[AgentDeps], _hint: str = "") -> str:
     """
-    [READ-ONLY] Fetches the schema for tables referenced in the query.
-    Limited to the public schema only. No row data is retrieved.
+    [READ-ONLY] Fetches the full schema for ALL columns of tables referenced in the query.
+    Scoped to the configured database schema. No row data is retrieved.
     (_hint is unused — present so Groq/llama sends a valid {} args object)
     """
     _check_and_increment_tool_calls(ctx.deps, "fetch_schema", "context_agent")
@@ -251,7 +298,7 @@ async def fetch_schema(ctx: RunContext[AgentDeps], _hint: str = "") -> str:
     except Exception as exc:
         return f"[SECURITY] Query rejected before schema fetch: {exc}"
 
-    schema = await fetch_jit_schema(ctx.deps.conn, ctx.deps.target_query)
+    schema = await fetch_jit_schema(ctx.deps.conn, ctx.deps.target_query, ctx.deps.schema)
     guarded = apply_dynamic_token_budget_guardrail(schema, {}, model_context_limit=8000)
     audit_log("SCHEMA_FETCHED", "context_agent", {"table_count": schema.count("Table:")})
     return guarded["schema"]
@@ -292,7 +339,7 @@ async def get_existing_indexes(ctx: RunContext[AgentDeps], _hint: str = "") -> s
     """
     _check_and_increment_tool_calls(ctx.deps, "get_existing_indexes", "context_agent")
     try:
-        idx_info = await fetch_existing_indexes(ctx.deps.conn, ctx.deps.target_query)
+        idx_info = await fetch_existing_indexes(ctx.deps.conn, ctx.deps.target_query, ctx.deps.schema)
         audit_log("EXISTING_INDEXES_FETCHED", "context_agent", {"length": len(idx_info)})
         return idx_info
     except Exception as exc:
@@ -303,12 +350,13 @@ async def get_existing_indexes(ctx: RunContext[AgentDeps], _hint: str = "") -> s
 @context_agent.tool
 async def get_table_statistics(ctx: RunContext[AgentDeps], _hint: str = "") -> str:
     """
-    [READ-ONLY] Fetches table size and estimated row count for tables referenced in the query.
+    [READ-ONLY] Fetches table size, row counts, live/dead tuples, and autovacuum
+    timestamps for tables referenced in the query.
     (_hint is unused — present so Groq/llama sends a valid {} args object)
     """
     _check_and_increment_tool_calls(ctx.deps, "get_table_statistics", "context_agent")
     try:
-        stats_info = await fetch_table_statistics(ctx.deps.conn, ctx.deps.target_query)
+        stats_info = await fetch_table_statistics(ctx.deps.conn, ctx.deps.target_query, ctx.deps.schema)
         audit_log("TABLE_STATS_FETCHED", "context_agent", {"length": len(stats_info)})
         return stats_info
     except Exception as exc:
