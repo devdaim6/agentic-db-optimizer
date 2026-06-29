@@ -51,7 +51,7 @@ from src.telemetry import (
     apply_dynamic_token_budget_guardrail,
     check_pg_stat_statements,
 )
-from src.agent import context_agent, hypothesis_agent, validation_agent, AgentDeps
+from src.agent import optimizer_agent, cleanup_agent, AgentDeps
 from src.security_guardrails import (
     audit_log,
     scrub_pii_from_query,
@@ -62,6 +62,8 @@ from src.security_guardrails import (
     get_audit_log_path,
 )
 from src.transaction_manager import test_hypothesis_in_transaction
+from src.plan_visualizer import render_plan_tree
+from rich.columns import Columns
 from src.history import record_run, get_recent_runs, fingerprint_query, get_history_db_path
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers import infer_provider
@@ -157,53 +159,6 @@ def _extract_json_from_llm_output(text: str) -> dict:
         raise ValueError(f"Expected a JSON object, got {type(obj).__name__}")
     return obj
 
-
-async def _gather_context_fallback(
-    conn, target_query: str, executable_query: str, schema: str = "public"
-) -> tuple:
-    """
-    Python fallback for context gathering — used when context_agent JSON is unparseable.
-    Calls the same underlying telemetry functions directly.
-    """
-    audit_log("CONTEXT_FALLBACK", "main", {"reason": "agent JSON parse failed"})
-    schema_details = "No schema available."
-    baseline_plan: list = []
-    baseline_exec_time = 0.0
-    existing_indexes = "Not available."
-    table_statistics = "Not available."
-
-    try:
-        schema_details = await fetch_jit_schema(conn, target_query, schema)
-    except Exception as e:
-        schema_details = f"Schema fetch error: {e}"
-
-    try:
-        plan_raw = await test_hypothesis_in_transaction(
-            conn, "", executable_query, agent_name="main_fallback"
-        )
-        if plan_raw and isinstance(plan_raw, list) and len(plan_raw) > 0:
-            baseline_exec_time = float(plan_raw[0].get("Execution Time", 0.0))
-            plan_raw[0]["Plan"] = condense_explain_plan(plan_raw[0]["Plan"])
-        baseline_plan = plan_raw or []
-    except Exception:
-        pass
-
-    try:
-        existing_indexes = await fetch_existing_indexes(conn, target_query, schema)
-    except Exception:
-        pass
-
-    try:
-        table_statistics = await fetch_table_statistics(conn, target_query, schema)
-    except Exception:
-        pass
-
-    return QueryContext(
-        schema_details=schema_details,
-        baseline_plan=baseline_plan,
-        existing_indexes=existing_indexes,
-        table_statistics=table_statistics,
-    ), baseline_exec_time
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -362,6 +317,18 @@ def optimize(
     asyncio.run(async_optimize(config_path, query, file, db_override=db, top_n=top_n, dry_run=dry_run))
 
 
+@app.command(name="cleanup")
+def cleanup(
+    config_path: str = typer.Option("agent-config.yaml", help="Path to config file"),
+    db: str = typer.Option(None, "--db", help="Override the database connection URI"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show proposed drops but do NOT apply changes"),
+):
+    """
+    Finds unused or redundant indexes and proposes safe DROP migrations to reduce bloat.
+    """
+    asyncio.run(async_cleanup(config_path, db_override=db, dry_run=dry_run))
+
+
 @app.command(name="show-audit")
 def show_audit(
     n: int = typer.Option(50, "--last", "-n", help="Number of recent audit events to display"),
@@ -453,6 +420,99 @@ def show_history(
 # ─────────────────────────────────────────────────────────────────────────────
 # Pipeline Orchestration
 # ─────────────────────────────────────────────────────────────────────────────
+
+async def async_cleanup(config_path: str, db_override: str = None, dry_run: bool = False):
+    try:
+        config = load_config(config_path)
+    except Exception as e:
+        console.print(f"[bold red]Configuration Error:[/bold red] {e}")
+        raise SystemExit(1)
+
+    if db_override:
+        config.database.connection_uri = db_override
+
+    model = build_model(config)
+    schema = config.database.db_schema
+
+    masked_uri = mask_connection_uri(config.database.connection_uri)
+    console.print(f"[bold blue]Connecting to Target Database for Cleanup:[/bold blue] {masked_uri}")
+    if dry_run:
+        console.print("[bold yellow]⚠  DRY RUN MODE — no DDL will be applied.[/bold yellow]")
+
+    try:
+        conn = await get_db_connection(config.database.connection_uri)
+    except Exception as e:
+        console.print(f"[bold red]Failed to connect to database:[/bold red] {e}")
+        raise SystemExit(1)
+
+    console.print("\n[bold yellow]Starting Autonomous Cleanup Analysis...[/bold yellow]")
+    deps = AgentDeps(conn=conn, target_query="CLEANUP_MODE", schema=schema)
+    
+    prompt = f"Find unused or redundant indexes in the '{schema}' schema and propose cleanup."
+    
+    try:
+        with _SpinnerContext("Agent analyzing index usage..."):
+            result = await cleanup_agent.run(prompt, deps=deps, model=model)
+            
+        raw_output = result.output
+        opt_data = _extract_json_from_llm_output(raw_output)
+        winning_ddl = opt_data.get("winning_ddl")
+        justification = opt_data.get("justification", "No justification provided.")
+        
+        if winning_ddl:
+            console.print("\n[bold green]✅ Found Cleanup Candidates![/bold green]")
+            
+            final_markdown = f"""
+### 🧠 Strategy
+{justification}
+
+### 🛠️ Proposed Deletions
+```sql
+{winning_ddl}
+```
+"""
+            console.print(Markdown(final_markdown))
+            
+            if dry_run:
+                console.print("\n[bold yellow]DRY RUN — drops NOT applied.[/bold yellow]")
+            else:
+                apply_change = typer.confirm("Do you want to apply these drops to the database now?", default=False)
+                
+                applied_successfully = False
+                if apply_change:
+                    try:
+                        console.print("[bold blue]Executing DDL...[/bold blue]")
+                        await conn.execute(winning_ddl)
+                        console.print("[bold green]✅ Cleanup successfully applied![/bold green]")
+                        applied_successfully = True
+                    except Exception as e:
+                        console.print(f"[bold red]Failed to apply cleanup:[/bold red] {e}")
+                else:
+                    console.print("[dim]Drops not applied.[/dim]")
+                    
+                # Store in history
+                record = RunRecord(
+                    query_fingerprint=fingerprint_query("CLEANUP_MODE"),
+                    query_preview="CLEANUP_MODE",
+                    status="success",
+                    winning_ddl=winning_ddl,
+                    applied=applied_successfully,
+                    llm_provider=infer_provider(model),
+                    llm_model=infer_model(model),
+                )
+                try:
+                    record_run(record)
+                except Exception as e:
+                    console.print(f"[dim]Failed to record history: {e}[/dim]")
+        else:
+            console.print("\n[bold green]Database is clean! No safe unused indexes to drop found.[/bold green]")
+            console.print(f"[dim]{justification}[/dim]")
+            
+    except Exception as e:
+        console.print(f"[bold red]Cleanup Error:[/bold red] {e}")
+    finally:
+        await conn.close()
+
 
 async def async_optimize(
     config_path: str,
@@ -643,307 +703,70 @@ async def _optimize_single_query(
         console.print(f"Query (literals redacted):\n[dim]{scrubbed_query[:400]}[/dim]")
         audit_log("QUERY_SELECTED", "main", {"mean_time_ms": mean_time})
 
-        # ── Phase 1: Context Gathering ─────────────────────────────────────
-        console.print("\n[bold yellow]Phase 1: Gathering Context (Agentic)...[/bold yellow]")
-        audit_log("PHASE_START", "main", {"phase": 1, "name": "context_gathering"})
+        # ── Autonomous Optimization Loop ───────────────────────────────────
+        console.print("\n[bold yellow]Starting Autonomous Loop Engineering Optimization...[/bold yellow]")
+        audit_log("PHASE_START", "main", {"phase": "autonomous_loop"})
 
         deps = AgentDeps(conn=conn, target_query=target_query, schema=schema)
-
-        context_prompt = (
-            f"Gather the schema, baseline plan, existing indexes, and table statistics "
-            f"for this query:\n{scrubbed_query}"
-        )
-
-        query_context: Optional[QueryContext] = None
-        baseline_exec_time_ms: float = mean_time
+        
+        loop_prompt = f"Target Query (literals redacted for privacy):\n{scrubbed_query}"
 
         try:
-            with _SpinnerContext("Phase 1: Gathering context from database..."):
-                context_result = await context_agent.run(
-                    context_prompt,
+            with _SpinnerContext(f"Agent reasoning and testing in sandbox..."):
+                result = await optimizer_agent.run(
+                    loop_prompt,
                     deps=deps,
                     model=model,
-                    model_settings={"parallel_tool_calls": False},
+                    model_settings={"max_model_requests": max_attempts * 3},
                 )
-            raw_output = context_result.output
-
-            ctx_data = _extract_json_from_llm_output(raw_output)
-            query_context = QueryContext(
-                schema_details=ctx_data.get("schema_details", "No schema available."),
-                baseline_plan=ctx_data.get("baseline_plan", []),
-                existing_indexes=ctx_data.get("existing_indexes", "Not available."),
-                table_statistics=ctx_data.get("table_statistics", "Not available."),
+            
+            raw_output = result.output
+            opt_data = _extract_json_from_llm_output(raw_output)
+            
+            opt_result = OptimizationResult(
+                winning_ddl=opt_data.get("winning_ddl"),
+                rollback_script=_generate_rollback_script(opt_data.get("winning_ddl") or ""),
+                baseline_execution_time_ms=float(opt_data.get("baseline_execution_time_ms", mean_time)),
+                optimized_execution_time_ms=opt_data.get("optimized_execution_time_ms"),
+                performance_gain_percent=float(opt_data.get("performance_gain_percent", 0.0)),
+                justification=opt_data.get("justification", "No justification provided."),
+                migration_script=f"-- Generated by DB Optimizer Agentic Pipeline\n{opt_data.get('winning_ddl', '')}\n"
             )
-            baseline_exec_time_ms = float(ctx_data.get("baseline_execution_time_ms", mean_time))
-
-            if (
-                ctx_data.get("schema_details", "") in ("", "No schema available.")
-                and not ctx_data.get("baseline_plan")
-            ):
-                console.print(
-                    "[yellow]Warning: context agent returned empty context — "
-                    "hypothesis quality may be reduced.[/yellow]"
-                )
-                audit_log("CONTEXT_EMPTY", "main", {"reason": "all fields at defaults"})
-
-            audit_log("PHASE_COMPLETE", "main", {
-                "phase": 1,
-                "status": "ok",
-                "baseline_exec_time_ms": baseline_exec_time_ms,
-            })
-            console.print(
-                f"[dim]✓ Context gathered. Baseline execution time: {baseline_exec_time_ms:.2f}ms[/dim]"
-            )
-
-        except ModelHTTPError:
-            raise
-
-        except (json.JSONDecodeError, ValidationError, KeyError) as e:
-            console.print(
-                f"[yellow]Context agent output parse error ({type(e).__name__}). "
-                f"Falling back to direct DB context gathering.[/yellow]"
-            )
-            audit_log("PHASE_FALLBACK", "main", {"phase": 1, "reason": str(e)[:200]})
-            result = await _gather_context_fallback(conn, target_query, executable_query, schema)
-            query_context, baseline_exec_time_ms = result
-            if baseline_exec_time_ms == 0.0:
-                baseline_exec_time_ms = mean_time
-
-        except Exception as e:
-            console.print(
-                f"[yellow]Context agent error ({type(e).__name__}: {str(e)[:80]}). "
-                f"Falling back to direct DB context gathering.[/yellow]"
-            )
-            audit_log("PHASE_FALLBACK", "main", {"phase": 1, "reason": str(e)[:200]})
-            result = await _gather_context_fallback(conn, target_query, executable_query, schema)
-            query_context, baseline_exec_time_ms = result
-            if baseline_exec_time_ms == 0.0:
-                baseline_exec_time_ms = mean_time
-
-        # ── Phase 2 & 3: Iterative Hypothesis → Validation Loop ───────────
-        attempt_history: list = []
-        optimization_succeeded = False
-
-        for attempt in range(1, max_attempts + 1):
-            # ── Phase 2: Hypothesis Generation ────────────────────────────
-            console.print(f"\n[bold yellow]Iteration {attempt}/{max_attempts}: Generating Hypothesis...[/bold yellow]")
-            audit_log("PHASE_START", "main", {"phase": 2, "attempt": attempt})
-
-            history_text = ""
-            if attempt_history:
-                history_text = "\n### Previous Attempt History & Feedback:\n"
-                for idx, hist in enumerate(attempt_history, 1):
-                    history_text += (
-                        f"{idx}. Proposed DDL: {hist['ddl']}\n"
-                        f"   Outcome: {hist['outcome']}\n"
-                        f"   Feedback: {hist['details']}\n\n"
-                    )
-                history_text += "IMPORTANT: Do NOT propose any DDL listed above. Try a different strategy.\n"
-
-            hypothesis_prompt = f"""Target Query (literals redacted for privacy):
-    {scrubbed_query}
-
-    Schema Details:
-    {query_context.schema_details}
-
-    Existing Indexes:
-    {query_context.existing_indexes}
-
-    Table Size & Row Count Statistics:
-    {query_context.table_statistics}
-
-    Baseline Execution Plan:
-    {json.dumps(query_context.baseline_plan, separators=(',', ':'))}
-
-    Baseline Execution Time: {baseline_exec_time_ms:.2f} ms
-    {history_text}
-    Propose ONE optimization DDL statement with concise technical reasoning.
-    """
-
-            with _SpinnerContext(f"Phase 2 (iteration {attempt}): Generating hypothesis..."):
-                hypothesis_result = await hypothesis_agent.run(
-                    hypothesis_prompt,
-                    model=model,
-                )
-            proposed_hypothesis = hypothesis_result.output or ""
-            audit_log("PHASE_COMPLETE", "main", {"phase": 2, "attempt": attempt})
-
-            # Robustly extract the DDL — scan all lines for the first DDL verb.
-            _DDL_PREFIXES = (
-                "CREATE INDEX", "CREATE UNIQUE INDEX", "CREATE STATISTICS",
-                "ANALYZE", "-- NO_OPTIMIZATION_POSSIBLE",
-            )
-            proposed_ddl = ""
-            justification_lines = []
-            ddl_found = False
-            for _line in proposed_hypothesis.strip().split("\n"):
-                _stripped = _line.strip()
-                if not ddl_found and any(
-                    _stripped.upper().startswith(p) for p in _DDL_PREFIXES
-                ):
-                    proposed_ddl = _stripped
-                    ddl_found = True
-                elif ddl_found:
-                    justification_lines.append(_line)
-            if not proposed_ddl:
-                _lines = proposed_hypothesis.strip().split("\n")
-                proposed_ddl = _lines[0].strip()
-                justification_lines = _lines[1:]
-            justification_text = "\n".join(justification_lines).strip()
-
-            if proposed_ddl.startswith("-- NO_OPTIMIZATION_POSSIBLE"):
-                console.print("[bold yellow]Hypothesis agent: no index optimization possible for this query type.[/bold yellow]")
-                console.print(f"[dim]{justification_text}[/dim]")
-                audit_log("NO_OPTIMIZATION_POSSIBLE", "main", {"attempt": attempt})
-                run_status = "no_optimization_possible"
-                break
-
-            # ── Phase 3: Validation ────────────────────────────────────────
-            console.print(f"[bold yellow]Iteration {attempt}/{max_attempts}: Validating Hypothesis...[/bold yellow]")
-            console.print(f"[dim]  Proposed: {proposed_ddl[:100]}[/dim]")
-            audit_log("PHASE_START", "main", {"phase": 3, "attempt": attempt})
-
-            deps._tool_call_count = 0  # Reset budget for fresh validation attempt
-
-            validation_prompt = f"""Target Query (literals redacted for privacy):
-    {scrubbed_query}
-
-    Proposed DDL Hypothesis:
-    {proposed_hypothesis}
-
-    Baseline Execution Time: {baseline_exec_time_ms:.2f} ms
-
-    Call test_hypothesis with the proposed DDL exactly as written above.
-    Compare execution_time_ms from the tool result with the baseline.
-    Compute performance_gain_percent = ((baseline - optimized) / baseline) * 100.
-    Return the JSON result object as specified in your instructions.
-    """
-
-            try:
-                with _SpinnerContext(f"Phase 3 (iteration {attempt}): Testing in sandbox..."):
-                    validation_result = await validation_agent.run(
-                        validation_prompt,
-                        deps=deps,
-                        model=model,
-                        model_settings={"parallel_tool_calls": False},
-                    )
-                raw_val = validation_result.output
-
-                val_data = _extract_json_from_llm_output(raw_val)
-                opt_result = OptimizationResult(
-                    winning_ddl=val_data.get("winning_ddl"),
-                    rollback_script=val_data.get("rollback_script") or _generate_rollback_script(proposed_ddl),
-                    baseline_execution_time_ms=float(val_data.get("baseline_execution_time_ms", baseline_exec_time_ms)),
-                    optimized_execution_time_ms=val_data.get("optimized_execution_time_ms"),
-                    performance_gain_percent=float(val_data.get("performance_gain_percent", 0.0)),
-                    justification=val_data.get("justification", justification_text),
-                    migration_script=val_data.get(
-                        "migration_script",
-                        f"-- Generated by DB Optimizer Agentic Pipeline\n{proposed_ddl}\n"
-                    ),
-                )
-                audit_log("PHASE_COMPLETE", "main", {
-                    "phase": 3, "attempt": attempt, "status": "ok",
-                    "perf_gain_pct": opt_result.performance_gain_percent,
-                })
-
-            except ModelHTTPError:
-                raise
-
-            except (json.JSONDecodeError, ValidationError, Exception) as val_err:
-                console.print(
-                    f"[yellow]Validation agent JSON parse issue ({type(val_err).__name__}). "
-                    f"Running sandbox directly.[/yellow]"
-                )
-                audit_log("VALIDATION_FALLBACK", "main", {"reason": str(val_err)[:200]})
-                try:
-                    from src.security_guardrails import validate_proposed_ddl, SecurityViolationError as SVE
-                    validate_proposed_ddl(proposed_ddl, agent_name="main_fallback")
-                    opt_plan_raw = await test_hypothesis_in_transaction(
-                        conn, proposed_ddl, executable_query, agent_name="main_fallback"
-                    )
-                    opt_exec_time = 0.0
-                    if opt_plan_raw and isinstance(opt_plan_raw, list):
-                        opt_exec_time = float(opt_plan_raw[0].get("Execution Time", 0.0))
-                    perf_gain = (
-                        ((baseline_exec_time_ms - opt_exec_time) / baseline_exec_time_ms * 100)
-                        if baseline_exec_time_ms > 0 else 0.0
-                    )
-                    opt_result = OptimizationResult(
-                        winning_ddl=proposed_ddl if perf_gain > 0 else None,
-                        rollback_script=_generate_rollback_script(proposed_ddl),
-                        baseline_execution_time_ms=baseline_exec_time_ms,
-                        optimized_execution_time_ms=opt_exec_time,
-                        performance_gain_percent=max(0.0, perf_gain),
-                        justification=justification_text or "See migration script.",
-                        migration_script=f"-- Generated by DB Optimizer\n{proposed_ddl}\n",
-                    )
-                except SVE as sec_e:
-                    opt_result = OptimizationResult(
-                        winning_ddl=None, rollback_script=None,
-                        baseline_execution_time_ms=baseline_exec_time_ms,
-                        optimized_execution_time_ms=None, performance_gain_percent=0.0,
-                        justification=f"Security violation: {sec_e}",
-                        migration_script="-- No valid migration",
-                    )
-                except Exception as fb_e:
-                    opt_result = OptimizationResult(
-                        winning_ddl=None, rollback_script=None,
-                        baseline_execution_time_ms=baseline_exec_time_ms,
-                        optimized_execution_time_ms=None, performance_gain_percent=0.0,
-                        justification=f"Validation error: {fb_e}",
-                        migration_script="-- No valid migration",
-                    )
-
-            # ── Iteration Decision ─────────────────────────────────────────
-            if opt_result is None:
-                break
-
+            
             perf_gain = opt_result.performance_gain_percent or 0.0
             winning_ddl = opt_result.winning_ddl
-
+            
             if winning_ddl and perf_gain > 0.0:
-                console.print(
-                    f"[bold green]✅ Success on iteration {attempt}! "
-                    f"Performance gain: {perf_gain:.2f}%[/bold green]"
-                )
-                audit_log("OPTIMIZATION_SUCCESS", "main", {
-                    "attempt": attempt, "perf_gain_pct": perf_gain, "ddl": winning_ddl[:200]
-                })
-                optimization_succeeded = True
-                break
+                console.print(f"[bold green]✅ Success! Performance gain: {perf_gain:.2f}%[/bold green]")
+                audit_log("OPTIMIZATION_SUCCESS", "main", {"perf_gain_pct": perf_gain, "ddl": winning_ddl[:200]})
+                run_status = "success"
             else:
-                outcome_msg = "No performance improvement" if winning_ddl else "DDL blocked or error"
-                opt_time = opt_result.optimized_execution_time_ms
-                details_msg = (
-                    f"Baseline: {opt_result.baseline_execution_time_ms:.2f}ms, "
-                    f"Optimized: {f'{opt_time:.2f}ms' if opt_time is not None else 'N/A'}"
-                    if winning_ddl else opt_result.justification
-                )
-                attempt_history.append({
-                    "ddl": proposed_ddl,
-                    "outcome": outcome_msg,
-                    "details": details_msg,
-                })
-                console.print(f"[bold red]Iteration {attempt}: {outcome_msg} — {details_msg}[/bold red]")
-                audit_log("OPTIMIZATION_ATTEMPT_FAILED", "main", {
-                    "attempt": attempt, "reason": outcome_msg
-                })
+                console.print("[yellow]Agent finished loop but found no improvements.[/yellow]")
+                audit_log("OPTIMIZATION_ATTEMPT_FAILED", "main", {"reason": "No improvement found"})
                 run_status = "no_improvement"
-        else:
-            # Loop exhausted without a successful break OR a NO_OPTIMIZATION_POSSIBLE break
-            if not optimization_succeeded and run_status not in ("no_optimization_possible",):
-                console.print(
-                    "\n[bold red]All optimization attempts exhausted without a successful improvement.[/bold red]"
-                )
-                run_status = "no_improvement"
+                
+        except ModelHTTPError:
+            raise
+        except Exception as e:
+            console.print(f"[yellow]Agent loop error: {e}[/yellow]")
+            audit_log("LOOP_ERROR", "main", {"reason": str(e)[:200]})
+            run_status = "error"
+            opt_result = None
 
         # ── Final Output ───────────────────────────────────────────────────
         console.print("\n[bold green]Optimization Pipeline Complete![/bold green]\n")
 
         if opt_result and opt_result.winning_ddl and (opt_result.performance_gain_percent or 0.0) > 0.0:
-            baseline_cost = _get_total_cost(query_context.baseline_plan)
-            baseline_scans = _find_scan_types(query_context.baseline_plan)
+            baseline_cost = 0.0
+            baseline_scans = []
+            try:
+                b_plan = await test_hypothesis_in_transaction(
+                    conn, "", executable_query, agent_name="main"
+                )
+                baseline_cost = _get_total_cost(b_plan)
+                baseline_scans = _find_scan_types(b_plan)
+            except Exception:
+                pass
             optimized_cost = 0.0
             optimized_scans = []
             try:
@@ -992,6 +815,16 @@ async def _optimize_single_query(
             )
             table.add_row("Access Scans", b_scans_str, o_scans_str, change_str)
             console.print(table)
+            
+            # Render EXPLAIN trees if available
+            try:
+                if 'b_plan' in locals() and 'opt_plan' in locals() and b_plan and opt_plan:
+                    console.print("\n[bold cyan]🌳 Visual EXPLAIN Plans[/bold cyan]")
+                    b_tree = render_plan_tree(b_plan, title="Baseline (Before)")
+                    o_tree = render_plan_tree(opt_plan, title="Optimized (After)")
+                    console.print(Columns([b_tree, o_tree], expand=True, equal=True))
+            except Exception as e:
+                console.print(f"[dim]Failed to render plan trees: {e}[/dim]")
 
             final_markdown = f"""
 ### 🧠 The Strategy

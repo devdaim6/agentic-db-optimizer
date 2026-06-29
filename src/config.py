@@ -40,6 +40,17 @@ class DBConfig(BaseModel):
                 )
             v = resolved
 
+        # Fallback to standard Postgres environment variables if standard default is used
+        if v == "postgresql://postgres:postgres@localhost:5432/my_dev_db":
+            pghost = os.environ.get("PGHOST")
+            pgport = os.environ.get("PGPORT", "5432")
+            pguser = os.environ.get("PGUSER", "postgres")
+            pgpassword = os.environ.get("PGPASSWORD", "")
+            pgdatabase = os.environ.get("PGDATABASE", "postgres")
+            if pghost or os.environ.get("PGDATABASE"):
+                auth = f"{pguser}:{pgpassword}@" if pgpassword else f"{pguser}@"
+                v = f"postgresql://{auth}{pghost or 'localhost'}:{pgport}/{pgdatabase}"
+
         allowed_schemes = ("postgresql://", "postgresql+asyncpg://", "postgres://")
         if not any(v.startswith(s) for s in allowed_schemes):
             raise ValueError(

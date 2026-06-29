@@ -2,7 +2,7 @@
 
 # 🛡️ Agentic DB Optimizer
 
-**An autonomous, multi-agent PostgreSQL query optimizer built for safety-critical production environments.**
+**An autonomous, loop-engineering PostgreSQL optimizer built for safety-critical production environments.**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -15,7 +15,7 @@
 
 ## What Is This?
 
-**Agentic DB Optimizer** is a CLI tool that autonomously finds and fixes slow PostgreSQL queries — without you writing a single line of SQL. It runs a **3-agent pipeline** that gathers real schema context, proposes an index or statistics optimization, tests it in a fully sandboxed transaction (always rolled back), measures actual EXPLAIN ANALYZE timings, and — if the improvement is real — exports timestamped UP/DOWN migration files and prompts you to apply it.
+**Agentic DB Optimizer** is a CLI tool that autonomously finds and fixes slow PostgreSQL queries — without you writing a single line of SQL. It runs a **ReAct loop-engineering pipeline** that gathers real schema context, proposes an index or statistics optimization, tests it in a fully sandboxed transaction (always rolled back), measures actual EXPLAIN ANALYZE timings, and — if the improvement is real — exports timestamped UP/DOWN migration files and prompts you to apply it.
 
 All DDL is gated through a **6-layer security stack** before touching your database. Your credentials never leave your machine. Your data never touches an LLM.
 
@@ -26,34 +26,24 @@ All DDL is gated through a **6-layer security stack** before touching your datab
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                     db-agent  CLI Entry                         │
-│           (uv run db-agent / --query / --file)                  │
+│    (optimize / cleanup / history / show-audit)                  │
 └─────────────────┬───────────────────────────────────────────────┘
                   │
          L4/L5 Security Gates
          (length limit + PII masking)
                   │
     ┌─────────────▼─────────────┐
-    │   Phase 1: context_agent  │  ← fetch_schema, get_baseline_plan,
-    │   (Read-only DB tools)    │    get_existing_indexes, get_table_statistics
-    └─────────────┬─────────────┘
-                  │  QueryContext (schema + plan + indexes + stats)
-    ┌─────────────▼─────────────┐
-    │ Phase 2: hypothesis_agent │  ← Pure reasoning, no DB access
-    │ (Pure LLM reasoning)      │    Proposes ONE DDL statement
-    └─────────────┬─────────────┘
-                  │  proposed_ddl
-    ┌─────────────▼─────────────┐
-    │ Phase 3: validation_agent │  ← L1–L4 security checks
-    │ (Sandboxed DDL testing)   │    test_hypothesis tool
-    │                           │    → BEGIN → DDL → EXPLAIN ANALYZE
-    │                           │    → ROLLBACK (always)
-    └─────────────┬─────────────┘
+    │  ReAct Agent Loop         │  ← Tools: fetch_schema, get_baseline_plan,
+    │  (optimizer or cleanup)   │           test_hypothesis, get_column_stats,
+    └─────────────┬─────────────┘           get_all_index_stats
+                  │
+        (Agent streams reasoning to CLI)
                   │
          perf_gain_percent > 0?
         ┌────────────────────┐
-   No ──► Feed back to Phase 2   (up to 3 iterations)
+   No ──► Refine Hypothesis  │ (up to 20 tool calls)
         └────────────────────┘
-   Yes ──► Side-by-side table + migrations/ + interactive apply
+   Yes ──► Side-by-side Visual Trees + interactive apply
 ```
 
 ---
@@ -65,13 +55,13 @@ Every DDL the LLM proposes passes through this stack **before any DB execution**
 | Layer | Name | What It Does |
 |:-----:|------|--------------|
 | **L1** | Input Sanitisation | Strips SQL comments and normalises whitespace — blocks `DR/**/OP` obfuscation tricks |
-| **L2** | Denylist | Blocks `DROP`, `DELETE`, `UPDATE`, `TRUNCATE`, `INSERT`, `GRANT`, `REVOKE`, `ALTER TABLE`, `CREATE EXTENSION`, `VACUUM FULL`, `REINDEX`, `pg_terminate_backend`, `dblink`, and more |
-| **L3** | Allowlist | DDL must begin with `CREATE INDEX`, `CREATE UNIQUE INDEX`, `CREATE STATISTICS`, `ANALYZE`, `SET LOCAL`, or `COMMENT ON` |
-| **L4** | Structural Limits | DDL ≤ 2,000 chars · Query ≤ 10,000 chars · Max 8 tool calls per agent · Max 10 schema tables |
+| **L2** | Denylist | Blocks `DROP TABLE`, `DELETE`, `UPDATE`, `TRUNCATE`, `INSERT`, `GRANT`, `REVOKE`, `ALTER TABLE` and more |
+| **L3** | Allowlist | DDL must begin with `CREATE INDEX`, `DROP INDEX CONCURRENTLY`, `ANALYZE`, `SET LOCAL`, or `COMMENT ON` |
+| **L4** | Structural Limits | DDL ≤ 2,000 chars · Query ≤ 10,000 chars · Max 20 tool calls per agent |
 | **L5** | PII Redaction | Scrubs email addresses, UUIDs, phone numbers, IPs, and long numeric IDs from queries **before** sending to any LLM |
-| **L6** | Audit Log | Every event (tool call, security block, DDL execution, migration apply) written to `~/.local/state/db-optimizer/agent_audit.log` in append-only JSON |
+| **L6** | Audit Log | Every event (tool call, security block, DDL execution, migration apply) written to `~/.local/state/db-optimizer/agent_audit.log` |
 
-The sandbox transaction itself also has a **3-second DB-level statement timeout** (`SET LOCAL statement_timeout = 3000`) and is **always rolled back** via `ForceRollbackException` — there is no code path that commits.
+The sandbox transaction itself also has a **3-second DB-level statement timeout** (`SET LOCAL statement_timeout = 3000`) and is **always rolled back** via `ForceRollbackException` — there is no code path that commits during testing.
 
 ---
 
@@ -105,8 +95,14 @@ pip install -e .
 
 **Step 1 — Set environment variables (never put secrets in files):**
 
+The agent will automatically use standard PostgreSQL variables if present:
 ```bash
-export DB_CONNECTION_URI="postgresql://user:password@host:5432/mydb?sslmode=require"
+export PGHOST="localhost"
+export PGPORT="5432"
+export PGUSER="postgres"
+export PGPASSWORD="password"
+export PGDATABASE="mydb"
+
 export LLM_API_KEY="gsk_..."          # Groq · or sk-... for OpenAI
 ```
 
@@ -118,16 +114,6 @@ cp agent-config.example.yaml agent-config.yaml
 
 The example file already uses `$DB_CONNECTION_URI` and `$LLM_API_KEY` — no edits needed if you set the env vars above.
 
-**To use a different provider**, edit `agent-config.yaml`:
-
-```yaml
-llm:
-  provider: "groq"           # groq | openai | ollama | anthropic | mistral
-  model_name: "llama-3.3-70b-versatile"
-  base_url: "https://api.groq.com/openai/v1"
-  api_key: "$LLM_API_KEY"
-```
-
 **To use Ollama (free, local, no API key needed):**
 
 ```yaml
@@ -137,67 +123,48 @@ llm:
   base_url: "http://localhost:11434"
 ```
 
-**Optional — enable pg_stat_statements** (for auto-discovery mode):
-
-```sql
--- In postgresql.conf:
-shared_preload_libraries = 'pg_stat_statements'
-
--- Then in your DB:
-CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
-```
-
 ---
 
 ## Usage
 
-### Auto-Discovery Mode
+The CLI features a **Real-Time Agentic Interface**. When running commands, you will see the agent's internal thought process and tool calls stream live to your terminal!
+
+### 1. Optimize Slow Queries
 Finds the worst query exceeding `slow_query_threshold_ms` in `pg_stat_statements` and optimizes it:
-
 ```bash
-uv run db-agent
+uv run db-agent optimize
 ```
 
-### Optimize a Specific Query
+Specific query string:
 ```bash
-uv run db-agent --query "SELECT * FROM orders WHERE user_id = \$1 AND status = \$2"
+uv run db-agent optimize --query "SELECT * FROM orders WHERE user_id = \$1 AND status = \$2"
 ```
 
-### Load a Query from a SQL File
+### 2. Cleanup Unused Indexes (Bloat Reduction)
+Autonomously finds unused or redundant indexes and proposes safe `DROP INDEX CONCURRENTLY` migrations:
 ```bash
-uv run db-agent --file path/to/slow_query.sql
+uv run db-agent cleanup
 ```
 
-### Custom Config Path
+### 3. View Analytics History
+View a beautiful dashboard of all your past optimizations and cleanups:
 ```bash
-uv run db-agent --config-path /etc/myapp/db-optimizer.yaml
+uv run db-agent history
 ```
 
 ---
 
 ## Pipeline Output
 
-### 1. Terminal Performance Table
-```
-📊 Side-by-Side Performance Comparison
-┌──────────────────────┬──────────────────────┬──────────────────────┬──────────────────────┐
-│ Metric               │ Baseline (Before)    │ Optimized (After)    │ Improvement          │
-├──────────────────────┼──────────────────────┼──────────────────────┼──────────────────────┤
-│ Execution Time       │ 421.50 ms            │ 12.10 ms             │ 🟢 97.13% faster     │
-│ Planner Est. Cost    │ 45000.12             │ 120.45               │ 🟢 99.73% reduction  │
-│ Access Scans         │ Seq Scan on orders   │ Index Scan on orders │ Index scan utilized  │
-└──────────────────────┴──────────────────────┴──────────────────────┴──────────────────────┘
-```
+### 1. Visual EXPLAIN Plans
+The tool parses PostgreSQL's raw EXPLAIN JSON and renders colorful, side-by-side ASCII trees in your terminal, making it easy to see the planner's transition from a `Seq Scan` to an `Index Scan`.
 
-### 2. Strategy Explanation + Migration Script
-The agent explains its reasoning and outputs the exact SQL:
-
-```sql
--- Migration UP: Applied optimization
--- Generated by DB Optimizer Agentic Pipeline
-
-CREATE INDEX CONCURRENTLY idx_orders_user_status ON orders (user_id, status);
+### 2. Interactive Apply Prompt
+The agent checks idempotency first, shows you the DDL, and asks for confirmation:
 ```
+Do you want to apply this migration to the database now? [y/N]:
+```
+*Zero changes are made unless you type yes!*
 
 ### 3. Timestamped Migration Files
 Saved next to your `agent-config.yaml` in `migrations/`:
@@ -205,41 +172,6 @@ Saved next to your `agent-config.yaml` in `migrations/`:
 migrations/
   20260601120000_optimize_up.sql
   20260601120000_optimize_down.sql   ← DROP INDEX CONCURRENTLY ...
-```
-
-### 4. Interactive Apply Prompt
-```
-Do you want to apply this migration to the database now? [y/N]:
-```
-The agent checks idempotency first — if the index already exists, it skips silently.
-
----
-
-## Environment Variables Reference
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `DB_CONNECTION_URI` | ✅ Yes | Full PostgreSQL connection string |
-| `LLM_API_KEY` | ✅ Yes (remote providers) | API key for Groq / OpenAI / etc. |
-| `DB_OPTIMIZER_TIMEOUT` | No | Pipeline timeout in seconds (default: `600`) |
-| `DB_OPTIMIZER_LOG_DIR` | No | Override audit log directory (default: `~/.local/state/db-optimizer/`) |
-
----
-
-## Project Structure
-
-```
-.
-├── agent-config.example.yaml   # Template config — copy to agent-config.yaml
-├── pyproject.toml
-└── src/
-    ├── agent.py                # context_agent · hypothesis_agent · validation_agent
-    ├── config.py               # YAML config loading + Pydantic validation
-    ├── main.py                 # Typer CLI · pipeline orchestration · rich UI
-    ├── models.py               # QueryContext · OptimizationResult Pydantic models
-    ├── security_guardrails.py  # L1–L6 security gates · PII masking · audit logger
-    ├── telemetry.py            # Read-only PostgreSQL introspection queries
-    └── transaction_manager.py  # Sandboxed transaction executor
 ```
 
 ---
@@ -259,7 +191,7 @@ The agent checks idempotency first — if the index already exists, it skips sil
 ## Security
 
 - **No data sent to LLMs** — only query structure (with literals redacted by L5)
-- **No DDL ever committed** — sandbox always rolls back
+- **No DDL ever committed during evaluation** — sandbox always rolls back
 - **Credentials** read from environment variables only — never from code
 - **Audit trail** at `~/.local/state/db-optimizer/agent_audit.log`
 

@@ -273,7 +273,7 @@ def check_allowlist(sql: str) -> Optional[str]:
 
 MAX_DDL_LENGTH = 2_000          # characters – stops prompt-stuffed mega-DDL
 MAX_QUERY_LENGTH = 10_000       # characters – pg_stat_statements queries can be long
-MAX_TOOL_CALLS_PER_AGENT = 8    # hard cap per agent invocation to prevent runaway loops
+MAX_TOOL_CALLS_PER_AGENT = 20   # hard cap per agent invocation to prevent runaway loops
 MAX_SCHEMA_TABLES = 10          # max tables that can be introspected per run
 
 

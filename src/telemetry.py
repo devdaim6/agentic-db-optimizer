@@ -410,3 +410,78 @@ async def fetch_table_statistics(
             f"  - Last Autovacuum : {last_vacuum}"
         )
     return "\n\n".join(output)
+
+
+async def fetch_column_statistics(
+    conn: asyncpg.Connection, table: str, column: str, schema: str = "public"
+) -> str:
+    """
+    [READ-ONLY] Fetches distinct counts (cardinality) and null fractions for a specific column.
+    Useful for determining if a column is a good index candidate.
+    """
+    stats_query = """
+        /* db-agent-internal */
+        SELECT 
+            n_distinct,
+            null_frac,
+            correlation
+        FROM pg_stats
+        WHERE schemaname = $1 AND tablename = $2 AND attname = $3;
+    """
+    row = await conn.fetchrow(stats_query, schema, table, column)
+    if not row:
+        return f"No statistics found for column '{column}' in table '{schema}.{table}' (has it been analyzed?)"
+    
+    n_distinct = row['n_distinct']
+    null_frac = row['null_frac']
+    correlation = row['correlation']
+    
+    dist_str = f"{n_distinct}" if n_distinct >= 0 else f"{abs(n_distinct * 100):.1f}% of total rows"
+    corr_str = f"{correlation:.3f}" if correlation is not None else "Unknown"
+    
+    return (
+        f"Column: {schema}.{table}.{column}\n"
+        f"  - Distinct Values: {dist_str}\n"
+        f"  - Null Fraction  : {null_frac * 100:.2f}%\n"
+        f"  - Correlation    : {corr_str}"
+    )
+
+
+async def fetch_all_index_stats(conn: asyncpg.Connection, schema: str = "public") -> str:
+    """
+    [READ-ONLY] Fetches all indexes in the schema along with their usage statistics (idx_scan).
+    Useful for identifying unused or redundant indexes for cleanup.
+    """
+    stats_query = """
+        /* db-agent-internal */
+        SELECT 
+            i.relname AS table_name, 
+            i.indexrelname AS index_name, 
+            i.idx_scan, 
+            pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
+            idx.indisunique,
+            idx.indisprimary,
+            pg_get_indexdef(i.indexrelid) AS index_def
+        FROM pg_stat_user_indexes i
+        JOIN pg_index idx ON i.indexrelid = idx.indexrelid
+        WHERE i.schemaname = $1
+        ORDER BY i.relname, i.indexrelname;
+    """
+    rows = await conn.fetch(stats_query, schema)
+    if not rows:
+        return f"No user indexes found in schema '{schema}'."
+    
+    output = []
+    for row in rows:
+        tags = []
+        if row['indisprimary']: tags.append("PRIMARY KEY")
+        if row['indisunique']: tags.append("UNIQUE")
+        tag_str = f" [{', '.join(tags)}]" if tags else ""
+        
+        output.append(
+            f"Table: {row['table_name']} | Index: {row['index_name']}{tag_str}\n"
+            f"  - Scans: {row['idx_scan']}\n"
+            f"  - Size : {row['index_size']}\n"
+            f"  - Def  : {row['index_def']}"
+        )
+    return "\n\n".join(output)
